@@ -1,7 +1,7 @@
 # Top Portugal
 
-Addon de catálogo Stremio/Nuvio/Arvio com listas **Top 50 filmes** e
-**Top 50 séries** de cada serviço de streaming em Portugal: Netflix, Disney+,
+Addon de catálogo Stremio/Nuvio/Arvio com listas **filmes** e
+**séries** de cada serviço de streaming em Portugal: Netflix, Disney+,
 Apple TV+, Hulu, HBO Max, Prime Video, Paramount+ e SkyShowtime.
 
 Os dados vêm do TMDB (watch providers, região PT apenas), ordenados por
@@ -11,7 +11,7 @@ popularidade, com títulos e descrições em português de Portugal. Cache de
 Cada catálogo traz o ícone pequeno do serviço em `/icon/<serviço>.png`
 (ex.: `/icon/netflix.png`, `/icon/disney.png`), recortado dos mosaicos dos
 Serviços. O nome do catálogo inclui o serviço, ex.:
-`Netflix - Top 50 Filmes Portugal`, `Disney+ - Top 50 Séries Portugal`.
+`Netflix Filmes Portugal`, `Disney+ Séries Portugal`.
 
 Variável obrigatória no alojamento: `TMDB_API_KEY` (chave gratuita do TMDB,
 só no painel do Render, nunca em ficheiros nem no chat). Sem ela, os

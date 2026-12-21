@@ -1,17 +1,20 @@
 // Top Portugal - Stremio/Nuvio/Arvio catalog addon (no dependencies, Node 18+)
-// Listas Top 50 filmes e Top 50 series de cada servico de streaming em Portugal,
-// via TMDB watch providers (regiao PT apenas), ordenadas por popularidade.
+// Todo o conteudo de filmes e series de cada servico de streaming em Portugal,
+// via TMDB watch providers (regiao PT apenas), ordenado por popularidade.
+// Catalogos: "Netflix Filmes Portugal", "Netflix Series Portugal", etc.
+// Sem limite de 50: a lista pagina com skip= (100 itens por pedido) e vai
+// buscar paginas seguintes ao TMDB discover a medida que se faz scroll.
 // Titulos e descricoes em portugues de Portugal (language=pt-PT).
 // Env obrigatoria: TMDB_API_KEY (chave gratuita do TMDB, so no painel do
 // alojamento, nunca em ficheiros). Sem chave, os catalogos abrem vazios.
 // Os itens sao mapeados para IDs IMDb (tt...) para os addons de fontes e
-// legendas encontrarem o filme/serie. Cache de 12 horas.
+// legendas encontrarem o filme/serie. Cache de 12 horas por bloco de 100.
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const PORT = process.env.PORT || 7000;
 const TTL = 12 * 60 * 60 * 1000;
-const TOP = 50;
+const PAGE = 100; // itens por pedido de catalogo (skip avanca de 100 em 100)
 
 const SERVICES = [
   { slug: 'netflix', name: 'Netflix', providers: '8|1796' },
@@ -32,12 +35,24 @@ const GENRES = { 28:'Ação',12:'Aventura',16:'Animação',35:'Comédia',80:'Cri
 
 const catalogDefs = [];
 for (const s of SERVICES) {
-  catalogDefs.push({ service: s, type: 'movie', id: `top-${s.slug}-filmes`, name: `${s.name} - Top 50 Filmes Portugal` });
-  catalogDefs.push({ service: s, type: 'series', id: `top-${s.slug}-series`, name: `${s.name} - Top 50 Séries Portugal` });
+  catalogDefs.push({ service: s, type: 'movie', id: `top-${s.slug}-filmes`, name: `${s.name} Filmes Portugal` });
+  catalogDefs.push({ service: s, type: 'series', id: `top-${s.slug}-series`, name: `${s.name} Séries Portugal` });
 }
 
-let cache = { at: 0, catalogs: new Map(), byId: new Map() };
+// Estado por catalogo: blocos de PAGE itens construidos em sequencia a partir
+// das paginas do TMDB discover (20 por pagina), sem duplicados nem buracos.
+const states = new Map(); // def.id -> {at, chunks:[], nextPage, totalPages, seen:Set, lock}
+const byId = new Map();
 const imdbCache = new Map(); // "movie:123" -> "tt..." | null
+
+function stateFor(def) {
+  let st = states.get(def.id);
+  if (!st || Date.now() - st.at > TTL) {
+    st = { at: Date.now(), chunks: [], nextPage: 1, totalPages: Infinity, seen: new Set(), lock: null };
+    states.set(def.id, st);
+  }
+  return st;
+}
 
 async function tmdb(pathname, params) {
   const key = process.env.TMDB_API_KEY;
@@ -65,64 +80,57 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
-async function loadCatalog(def) {
-  const kind = def.type === 'movie' ? 'movie' : 'tv';
-  const seen = new Set(); const items = [];
-  for (let page = 1; page <= 3 && items.length < TOP; page++) {
-    const d = await tmdb(`/discover/${kind}`, {
-      watch_region: 'PT',
-      with_watch_providers: def.service.providers,
-      watch_monetization_types: 'flatrate',
-      sort_by: 'popularity.desc',
-      'vote_count.gte': def.type === 'movie' ? '20' : '10',
-      include_adult: 'false',
-      page: String(page),
-    });
-    if (!d || !d.results || !d.results.length) break;
-    for (const it of d.results) {
-      if (!it.poster_path || seen.has(it.id)) continue;
-      seen.add(it.id); items.push(it);
-      if (items.length >= TOP) break;
-    }
-  }
-  const metas = await mapLimit(items, 10, async it => {
-    const imdb = await imdbId(def.type, it.id);
-    const date = it.release_date || it.first_air_date || '';
-    return {
-      id: imdb || `tmdb:${it.id}`, tmdbId: it.id, type: def.type,
-      name: it.title || it.name || '',
-      poster: 'https://image.tmdb.org/t/p/w500' + it.poster_path,
-      posterShape: 'poster',
-      background: it.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + it.backdrop_path : undefined,
-      description: it.overview || undefined,
-      releaseInfo: date ? date.slice(0, 4) : undefined,
-      released: date ? date + 'T00:00:00.000Z' : undefined,
-      imdbRating: it.vote_average ? it.vote_average.toFixed(1) : undefined,
-      genres: (it.genre_ids || []).map(g => GENRES[g]).filter(Boolean),
-    };
-  });
-  return metas;
+function toMeta(def, it, imdb) {
+  const date = it.release_date || it.first_air_date || '';
+  return {
+    id: imdb || `tmdb:${it.id}`, tmdbId: it.id, type: def.type,
+    name: it.title || it.name || '',
+    poster: 'https://image.tmdb.org/t/p/w500' + it.poster_path,
+    posterShape: 'poster',
+    background: it.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + it.backdrop_path : undefined,
+    description: it.overview || undefined,
+    releaseInfo: date ? date.slice(0, 4) : undefined,
+    released: date ? date + 'T00:00:00.000Z' : undefined,
+    imdbRating: it.vote_average ? it.vote_average.toFixed(1) : undefined,
+    genres: (it.genre_ids || []).map(g => GENRES[g]).filter(Boolean),
+  };
 }
 
-let loading = null;
-async function loadAll() {
-  if (Date.now() - cache.at < TTL && cache.catalogs.size) return cache;
-  if (loading) return loading;
-  loading = (async () => {
-    const catalogs = new Map(); const byId = new Map();
-    await mapLimit(catalogDefs, 4, async def => {
-      try {
-        const metas = await loadCatalog(def);
-        catalogs.set(def.id, metas);
-        for (const m of metas) if (!byId.has(m.id)) byId.set(m.id, m);
-        console.log(def.id, metas.length);
-      } catch (e) { console.log(def.id, e.message); catalogs.set(def.id, []); }
-    });
-    cache = { at: Date.now(), catalogs, byId };
-    loading = null;
-    return cache;
-  })();
-  return loading;
+// Constroi blocos ate ao indice pedido (inclusive) ou ate o TMDB acabar.
+async function ensureChunk(def, idx) {
+  const st = stateFor(def);
+  while (st.chunks.length <= idx && st.nextPage <= st.totalPages) {
+    if (st.lock) { await st.lock; continue; }
+    st.lock = (async () => {
+      const kind = def.type === 'movie' ? 'movie' : 'tv';
+      const items = [];
+      while (items.length < PAGE && st.nextPage <= st.totalPages) {
+        const d = await tmdb(`/discover/${kind}`, {
+          watch_region: 'PT',
+          with_watch_providers: def.service.providers,
+          watch_monetization_types: 'flatrate',
+          sort_by: 'popularity.desc',
+          include_adult: 'false',
+          page: String(st.nextPage),
+        });
+        if (!d || !d.results) { st.totalPages = 0; break; }
+        st.totalPages = Math.min(d.total_pages || 0, 500);
+        st.nextPage++;
+        for (const it of d.results) {
+          if (!it.poster_path || st.seen.has(it.id)) continue;
+          st.seen.add(it.id); items.push(it);
+          if (items.length >= PAGE) break;
+        }
+        if (!d.results.length) break;
+      }
+      const metas = await mapLimit(items, 10, async it => toMeta(def, it, await imdbId(def.type, it.id)));
+      for (const m of metas) if (!byId.has(m.id)) byId.set(m.id, m);
+      st.chunks.push(metas);
+      console.log(def.id, 'bloco', st.chunks.length - 1, metas.length, 'totalPages', st.totalPages);
+    })();
+    try { await st.lock; } finally { st.lock = null; }
+  }
+  return st.chunks[idx] || [];
 }
 
 const preview = m => { const { tmdbId, released, ...rest } = m; return rest; };
@@ -143,8 +151,8 @@ async function seriesVideos(m) {
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.1.0', name: 'Top Portugal',
-    description: 'Top 50 filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
+    id: 'org.top.portugal', version: '0.2.0', name: 'Top Portugal',
+    description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
     resources: ['catalog', 'meta'], types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'],
@@ -165,9 +173,9 @@ const server = http.createServer(async (req, res) => {
   const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(body)); };
   try {
     if (url.pathname === '/' || url.pathname === '/health') {
-      const total = [...cache.catalogs.values()].reduce((n, c) => n + c.length, 0);
-      return send(200, { ok: true, service: 'Top Portugal', catalogs: cache.catalogs.size, items: total,
-        updatedAt: cache.at ? new Date(cache.at).toISOString() : null,
+      let total = 0, catalogs = 0;
+      for (const st of states.values()) { if (st.chunks.length) catalogs++; total += st.chunks.reduce((n, c) => n + c.length, 0); }
+      return send(200, { ok: true, service: 'Top Portugal', catalogs, items: total,
         tmdbConfigured: Boolean(process.env.TMDB_API_KEY) });
     }
     if (url.pathname === '/manifest.json') {
@@ -184,20 +192,20 @@ const server = http.createServer(async (req, res) => {
       return send(404, { error: 'icon not found' });
     }
     // Nuvio junta extras ao pedido: /catalog/movie/<id>/genre=....json - aceitar e ignorar,
-    // excepto skip, que pagina a lista.
+    // excepto skip, que pagina todo o conteudo (blocos de PAGE itens).
     m = url.pathname.match(/^\/catalog\/(movie|series)\/([a-z0-9-]+)(?:\/([^/]+))?\.json$/);
     if (m) {
       const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
       if (!def) return send(404, { metas: [] });
       const skipM = (m[3] || '').match(/skip=(\d+)/);
       const skip = skipM ? +skipM[1] : 0;
-      const { catalogs } = await loadAll();
-      const metas = (catalogs.get(def.id) || []).slice(skip, skip + TOP);
+      const idx = Math.floor(skip / PAGE);
+      let metas = (await ensureChunk(def, idx)).slice(skip % PAGE);
+      if (metas.length < PAGE) metas = metas.concat(await ensureChunk(def, idx + 1)).slice(0, PAGE);
       return send(200, { metas: metas.map(preview) });
     }
     m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
     if (m) {
-      const { byId } = await loadAll();
       const item = byId.get(decodeURIComponent(m[2]));
       if (!item || item.type !== m[1]) return send(404, { meta: null });
       const meta = { ...item }; delete meta.tmdbId;
@@ -207,4 +215,4 @@ const server = http.createServer(async (req, res) => {
     send(404, { error: 'not found' });
   } catch (e) { console.log(e); send(500, { error: String(e.message || e) }); }
 });
-server.listen(PORT, () => { console.log('Top Portugal on', PORT); loadAll().catch(e => console.log('warmup', e.message)); });
+server.listen(PORT, () => { console.log('Top Portugal on', PORT); });

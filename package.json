@@ -1,1 +1,1 @@
-{"description":"Addon Top Portugal: Top 50 filmes e series de cada servico de streaming em Portugal","engines":{"node":">=18"},"main":"server.js","name":"top-portugal","scripts":{"start":"node server.js"},"version":"0.1.0"}
+{"description": "Addon Top Portugal: filmes e series de cada servico de streaming em Portugal", "engines": {"node": ">=18"}, "main": "server.js", "name": "top-portugal", "scripts": {"start": "node server.js"}, "version": "0.2.0"}
