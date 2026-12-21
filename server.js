@@ -1,0 +1,210 @@
+// Top Portugal - Stremio/Nuvio/Arvio catalog addon (no dependencies, Node 18+)
+// Listas Top 50 filmes e Top 50 series de cada servico de streaming em Portugal,
+// via TMDB watch providers (regiao PT apenas), ordenadas por popularidade.
+// Titulos e descricoes em portugues de Portugal (language=pt-PT).
+// Env obrigatoria: TMDB_API_KEY (chave gratuita do TMDB, so no painel do
+// alojamento, nunca em ficheiros). Sem chave, os catalogos abrem vazios.
+// Os itens sao mapeados para IDs IMDb (tt...) para os addons de fontes e
+// legendas encontrarem o filme/serie. Cache de 12 horas.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const PORT = process.env.PORT || 7000;
+const TTL = 12 * 60 * 60 * 1000;
+const TOP = 50;
+
+const SERVICES = [
+  { slug: 'netflix', name: 'Netflix', providers: '8|1796' },
+  { slug: 'disney', name: 'Disney+', providers: '337' },
+  { slug: 'apple', name: 'Apple TV+', providers: '350' },
+  { slug: 'hulu', name: 'Hulu', providers: '15' },
+  { slug: 'hbomax', name: 'HBO Max', providers: '1899|1825' },
+  { slug: 'prime', name: 'Prime Video', providers: '9|119' },
+  { slug: 'paramount', name: 'Paramount+', providers: '2303' },
+  { slug: 'skyshowtime', name: 'SkyShowtime', providers: '1773' },
+];
+
+const GENRES = { 28:'Ação',12:'Aventura',16:'Animação',35:'Comédia',80:'Crime',99:'Documentário',
+  18:'Drama',10751:'Família',14:'Fantasia',36:'História',27:'Terror',10402:'Música',9648:'Mistério',
+  10749:'Romance',878:'Ficção Científica',10770:'Telefilme',53:'Thriller',10752:'Guerra',37:'Faroeste',
+  10759:'Ação e Aventura',10762:'Crianças',10763:'Notícias',10764:'Reality',10765:'Ficção Científica e Fantasia',
+  10766:'Novela',10767:'Talk Show',10768:'Guerra e Política' };
+
+const catalogDefs = [];
+for (const s of SERVICES) {
+  catalogDefs.push({ service: s, type: 'movie', id: `top-${s.slug}-filmes`, name: `${s.name} - Top 50 Filmes Portugal` });
+  catalogDefs.push({ service: s, type: 'series', id: `top-${s.slug}-series`, name: `${s.name} - Top 50 Séries Portugal` });
+}
+
+let cache = { at: 0, catalogs: new Map(), byId: new Map() };
+const imdbCache = new Map(); // "movie:123" -> "tt..." | null
+
+async function tmdb(pathname, params) {
+  const key = process.env.TMDB_API_KEY;
+  if (!key) return null;
+  const qs = new URLSearchParams({ api_key: key, language: 'pt-PT', ...params });
+  const r = await fetch(`https://api.themoviedb.org/3${pathname}?${qs}`);
+  if (!r.ok) { console.log('TMDB', pathname, r.status); return null; }
+  return r.json();
+}
+
+async function imdbId(type, tmdbId) {
+  const k = `${type}:${tmdbId}`;
+  if (imdbCache.has(k)) return imdbCache.get(k);
+  const d = await tmdb(`/${type === 'movie' ? 'movie' : 'tv'}/${tmdbId}/external_ids`, {});
+  const imdb = (d && d.imdb_id) || null;
+  imdbCache.set(k, imdb);
+  return imdb;
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length); let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) { const j = i++; out[j] = await fn(items[j]); }
+  }));
+  return out;
+}
+
+async function loadCatalog(def) {
+  const kind = def.type === 'movie' ? 'movie' : 'tv';
+  const seen = new Set(); const items = [];
+  for (let page = 1; page <= 3 && items.length < TOP; page++) {
+    const d = await tmdb(`/discover/${kind}`, {
+      watch_region: 'PT',
+      with_watch_providers: def.service.providers,
+      watch_monetization_types: 'flatrate',
+      sort_by: 'popularity.desc',
+      'vote_count.gte': def.type === 'movie' ? '20' : '10',
+      include_adult: 'false',
+      page: String(page),
+    });
+    if (!d || !d.results || !d.results.length) break;
+    for (const it of d.results) {
+      if (!it.poster_path || seen.has(it.id)) continue;
+      seen.add(it.id); items.push(it);
+      if (items.length >= TOP) break;
+    }
+  }
+  const metas = await mapLimit(items, 10, async it => {
+    const imdb = await imdbId(def.type, it.id);
+    const date = it.release_date || it.first_air_date || '';
+    return {
+      id: imdb || `tmdb:${it.id}`, tmdbId: it.id, type: def.type,
+      name: it.title || it.name || '',
+      poster: 'https://image.tmdb.org/t/p/w500' + it.poster_path,
+      posterShape: 'poster',
+      background: it.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + it.backdrop_path : undefined,
+      description: it.overview || undefined,
+      releaseInfo: date ? date.slice(0, 4) : undefined,
+      released: date ? date + 'T00:00:00.000Z' : undefined,
+      imdbRating: it.vote_average ? it.vote_average.toFixed(1) : undefined,
+      genres: (it.genre_ids || []).map(g => GENRES[g]).filter(Boolean),
+    };
+  });
+  return metas;
+}
+
+let loading = null;
+async function loadAll() {
+  if (Date.now() - cache.at < TTL && cache.catalogs.size) return cache;
+  if (loading) return loading;
+  loading = (async () => {
+    const catalogs = new Map(); const byId = new Map();
+    await mapLimit(catalogDefs, 4, async def => {
+      try {
+        const metas = await loadCatalog(def);
+        catalogs.set(def.id, metas);
+        for (const m of metas) if (!byId.has(m.id)) byId.set(m.id, m);
+        console.log(def.id, metas.length);
+      } catch (e) { console.log(def.id, e.message); catalogs.set(def.id, []); }
+    });
+    cache = { at: Date.now(), catalogs, byId };
+    loading = null;
+    return cache;
+  })();
+  return loading;
+}
+
+const preview = m => { const { tmdbId, released, ...rest } = m; return rest; };
+
+async function seriesVideos(m) {
+  const d = await tmdb(`/tv/${m.tmdbId}`, {});
+  if (!d || !d.seasons) return undefined;
+  const videos = [];
+  for (const s of d.seasons) {
+    if (!s.season_number || !s.episode_count) continue;
+    for (let ep = 1; ep <= s.episode_count && videos.length < 600; ep++)
+      videos.push({ id: `${m.id}:${s.season_number}:${ep}`, title: `Episódio ${ep}`,
+        season: s.season_number, episode: ep,
+        released: s.air_date ? s.air_date + 'T00:00:00.000Z' : m.released });
+  }
+  return videos.length ? videos : undefined;
+}
+
+function manifest(base) {
+  return {
+    id: 'org.top.portugal', version: '0.1.0', name: 'Top Portugal',
+    description: 'Top 50 filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
+    logo: `${base}/icon/top-portugal.png`,
+    background: `${base}/icon/top-portugal-bg.png`,
+    resources: ['catalog', 'meta'], types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'],
+    catalogs: catalogDefs.map(def => ({
+      type: def.type, id: def.id, name: def.name,
+      icon: `${base}/icon/${def.service.slug}.png`,
+      logo: `${base}/icon/${def.service.slug}.png`,
+      extra: [{ name: 'skip', isRequired: false }, { name: 'genre', isRequired: false }],
+    })),
+    behaviorHints: { configurable: false },
+  };
+}
+
+const ICONS = new Set([...SERVICES.map(s => s.slug), 'top-portugal', 'top-portugal-bg']);
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(body)); };
+  try {
+    if (url.pathname === '/' || url.pathname === '/health') {
+      const total = [...cache.catalogs.values()].reduce((n, c) => n + c.length, 0);
+      return send(200, { ok: true, service: 'Top Portugal', catalogs: cache.catalogs.size, items: total,
+        updatedAt: cache.at ? new Date(cache.at).toISOString() : null,
+        tmdbConfigured: Boolean(process.env.TMDB_API_KEY) });
+    }
+    if (url.pathname === '/manifest.json') {
+      const proto = req.headers['x-forwarded-proto'] || 'http';
+      return send(200, manifest(`${proto}://${req.headers.host}`));
+    }
+    let m = url.pathname.match(/^\/icon\/([a-z-]+)\.png$/);
+    if (m && ICONS.has(m[1])) {
+      const file = path.join(__dirname, 'icons', m[1] + '.png');
+      if (fs.existsSync(file)) {
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=86400' });
+        return res.end(fs.readFileSync(file));
+      }
+      return send(404, { error: 'icon not found' });
+    }
+    // Nuvio junta extras ao pedido: /catalog/movie/<id>/genre=....json - aceitar e ignorar,
+    // excepto skip, que pagina a lista.
+    m = url.pathname.match(/^\/catalog\/(movie|series)\/([a-z0-9-]+)(?:\/([^/]+))?\.json$/);
+    if (m) {
+      const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
+      if (!def) return send(404, { metas: [] });
+      const skipM = (m[3] || '').match(/skip=(\d+)/);
+      const skip = skipM ? +skipM[1] : 0;
+      const { catalogs } = await loadAll();
+      const metas = (catalogs.get(def.id) || []).slice(skip, skip + TOP);
+      return send(200, { metas: metas.map(preview) });
+    }
+    m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
+    if (m) {
+      const { byId } = await loadAll();
+      const item = byId.get(decodeURIComponent(m[2]));
+      if (!item || item.type !== m[1]) return send(404, { meta: null });
+      const meta = { ...item }; delete meta.tmdbId;
+      if (item.type === 'series') meta.videos = await seriesVideos(item);
+      return send(200, { meta });
+    }
+    send(404, { error: 'not found' });
+  } catch (e) { console.log(e); send(500, { error: String(e.message || e) }); }
+});
+server.listen(PORT, () => { console.log('Top Portugal on', PORT); loadAll().catch(e => console.log('warmup', e.message)); });
