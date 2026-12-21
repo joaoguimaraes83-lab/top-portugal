@@ -16,16 +16,25 @@ const PORT = process.env.PORT || 7000;
 const TTL = 12 * 60 * 60 * 1000;
 const PAGE = 100; // itens por pedido de catalogo (skip avanca de 100 em 100)
 
+// Servicos principais em Portugal, por ordem. Hulu e Paramount+ sairam:
+// nao operam diretamente em PT (conteudo via Disney+ e SkyShowtime).
 const SERVICES = [
   { slug: 'netflix', name: 'Netflix', providers: '8|1796' },
   { slug: 'disney', name: 'Disney+', providers: '337' },
   { slug: 'apple', name: 'Apple TV+', providers: '350' },
-  { slug: 'hulu', name: 'Hulu', providers: '15' },
   { slug: 'hbomax', name: 'HBO Max', providers: '1899|1825' },
   { slug: 'prime', name: 'Prime Video', providers: '9|119' },
-  { slug: 'paramount', name: 'Paramount+', providers: '2303' },
   { slug: 'skyshowtime', name: 'SkyShowtime', providers: '1773' },
+  { slug: 'filmin', name: 'Filmin', providers: '63|64' },
+  { slug: 'mubi', name: 'MUBI', providers: '11' },
+  { slug: 'crunchyroll', name: 'Crunchyroll', providers: '283' },
+  { slug: 'pluto', name: 'Pluto TV', providers: '300' },
+  { slug: 'curiosity', name: 'Curiosity Stream', providers: '190' },
+  { slug: 'rakuten', name: 'Rakuten TV', providers: '35' },
 ];
+// Lojas de aluguer/compra e canais duplicados ficam de fora da descoberta.
+const EXCLUDE_IDS = new Set([2, 3, 10, 192, 15, 2303]); // Apple Store, Google Play, Amazon Video, YouTube, Hulu, Paramount+
+const EXCLUDE_NAME = /Amazon Channel|Apple TV Channel|Roku Premium Channel/i;
 
 const GENRES = { 28:'Ação',12:'Aventura',16:'Animação',35:'Comédia',80:'Crime',99:'Documentário',
   18:'Drama',10751:'Família',14:'Fantasia',36:'História',27:'Terror',10402:'Música',9648:'Mistério',
@@ -33,10 +42,40 @@ const GENRES = { 28:'Ação',12:'Aventura',16:'Animação',35:'Comédia',80:'Cri
   10759:'Ação e Aventura',10762:'Crianças',10763:'Notícias',10764:'Reality',10765:'Ficção Científica e Fantasia',
   10766:'Novela',10767:'Talk Show',10768:'Guerra e Política' };
 
-const catalogDefs = [];
-for (const s of SERVICES) {
-  catalogDefs.push({ service: s, type: 'movie', id: `top-${s.slug}-filmes`, name: `${s.name} Filmes Portugal` });
-  catalogDefs.push({ service: s, type: 'series', id: `top-${s.slug}-series`, name: `${s.name} Séries Portugal` });
+let catalogDefs = [];
+function rebuildCatalogs(services) {
+  catalogDefs = [];
+  for (const s of services) {
+    catalogDefs.push({ service: s, type: 'movie', id: `top-${s.slug}-filmes`, name: `${s.name} Filmes Portugal` });
+    catalogDefs.push({ service: s, type: 'series', id: `top-${s.slug}-series`, name: `${s.name} Séries Portugal` });
+  }
+}
+rebuildCatalogs(SERVICES);
+const slugify = n => n.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/\+/g, 'plus').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+// Descobre todos os outros servicos com presenca em PT no TMDB e junta-os
+// depois dos principais. Corre uma vez por arranque (cache no processo).
+let providersLoaded = null;
+function loadProviders() {
+  if (providersLoaded) return providersLoaded;
+  providersLoaded = (async () => {
+    const known = new Set(SERVICES.flatMap(s => s.providers.split('|').map(Number)));
+    const found = new Map();
+    for (const kind of ['movie', 'tv']) {
+      const d = await tmdb(`/watch/providers/${kind}`, { watch_region: 'PT' });
+      for (const p of (d && d.results) || []) {
+        if (known.has(p.provider_id) || EXCLUDE_IDS.has(p.provider_id)) continue;
+        if (EXCLUDE_NAME.test(p.provider_name)) continue;
+        if (!found.has(p.provider_id)) found.set(p.provider_id, p);
+      }
+    }
+    const extra = [...found.values()]
+      .sort((a, b) => (a.display_priority ?? 999) - (b.display_priority ?? 999))
+      .map(p => ({ slug: slugify(p.provider_name), name: p.provider_name, providers: String(p.provider_id) }));
+    if (extra.length) { rebuildCatalogs([...SERVICES, ...extra]); console.log('servicos PT:', SERVICES.length + extra.length); }
+    return extra.length;
+  })().catch(e => { console.log('providers', e.message); providersLoaded = null; return 0; });
+  return providersLoaded;
 }
 
 // Estado por catalogo: blocos de PAGE itens construidos em sequencia a partir
@@ -108,7 +147,7 @@ async function ensureChunk(def, idx) {
         const d = await tmdb(`/discover/${kind}`, {
           watch_region: 'PT',
           with_watch_providers: def.service.providers,
-          watch_monetization_types: 'flatrate',
+          watch_monetization_types: 'flatrate|free|ads',
           sort_by: 'popularity.desc',
           include_adult: 'false',
           page: String(st.nextPage),
@@ -151,15 +190,15 @@ async function seriesVideos(m) {
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.2.0', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.3.0', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
     resources: ['catalog', 'meta'], types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'],
     catalogs: catalogDefs.map(def => ({
       type: def.type, id: def.id, name: def.name,
-      icon: `${base}/icon/${def.service.slug}.png`,
-      logo: `${base}/icon/${def.service.slug}.png`,
+      icon: `${base}/icon/${ICONS.has(def.service.slug) ? def.service.slug : 'top-portugal'}.png`,
+      logo: `${base}/icon/${ICONS.has(def.service.slug) ? def.service.slug : 'top-portugal'}.png`,
       extra: [{ name: 'skip', isRequired: false }, { name: 'genre', isRequired: false }],
     })),
     behaviorHints: { configurable: false },
@@ -178,7 +217,7 @@ const server = http.createServer(async (req, res) => {
       return send(200, { ok: true, service: 'Top Portugal', catalogs, items: total,
         tmdbConfigured: Boolean(process.env.TMDB_API_KEY) });
     }
-    if (url.pathname === '/manifest.json') {
+    if (url.pathname === '/manifest.json') { await loadProviders();
       const proto = req.headers['x-forwarded-proto'] || 'http';
       return send(200, manifest(`${proto}://${req.headers.host}`));
     }
@@ -195,7 +234,7 @@ const server = http.createServer(async (req, res) => {
     // excepto skip, que pagina todo o conteudo (blocos de PAGE itens).
     m = url.pathname.match(/^\/catalog\/(movie|series)\/([a-z0-9-]+)(?:\/([^/]+))?\.json$/);
     if (m) {
-      const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
+      await loadProviders(); const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
       if (!def) return send(404, { metas: [] });
       const skipM = (m[3] || '').match(/skip=(\d+)/);
       const skip = skipM ? +skipM[1] : 0;
