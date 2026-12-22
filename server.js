@@ -97,7 +97,8 @@ async function tmdb(pathname, params) {
   const key = process.env.TMDB_API_KEY;
   if (!key) return null;
   const qs = new URLSearchParams({ api_key: key, language: 'pt-PT', ...params });
-  const r = await fetch(`https://api.themoviedb.org/3${pathname}?${qs}`);
+  const r = await fetch(`https://api.themoviedb.org/3${pathname}?${qs}`, { signal: AbortSignal.timeout(10000) }).catch(() => null);
+  if (!r) { console.log('TMDB timeout', pathname); return null; }
   if (!r.ok) { console.log('TMDB', pathname, r.status); return null; }
   return r.json();
 }
@@ -190,7 +191,7 @@ async function seriesVideos(m) {
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.3.0', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.3.1', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
@@ -207,17 +208,40 @@ function manifest(base) {
 
 const ICONS = new Set([...SERVICES.map(s => s.slug), 'top-portugal', 'top-portugal-bg']);
 
+
+// Meta must survive restarts: byId only holds catalogs built since boot,
+// so resolve tt/tmdb ids straight from TMDB on a miss.
+async function metaFallback(type, id) {
+  const kind = type === 'movie' ? 'movie' : 'tv';
+  let tmdbId = null;
+  if (id.startsWith('tmdb:')) tmdbId = +id.slice(5);
+  else if (/^tt\d+$/.test(id)) {
+    const d = await tmdb(`/find/${id}`, { external_source: 'imdb_id' });
+    const hit = d && (kind === 'movie' ? d.movie_results : d.tv_results || [])[0];
+    if (hit) tmdbId = hit.id;
+  }
+  if (!tmdbId) return null;
+  const d = await tmdb(`/${kind}/${tmdbId}`, { append_to_response: 'external_ids' });
+  if (!d) return null;
+  const def = { type };
+  const item = toMeta(def, { ...d, genre_ids: (d.genres || []).map(g => g.id) },
+    (d.external_ids && d.external_ids.imdb_id) || (id.startsWith('tt') ? id : null));
+  byId.set(item.id, item);
+  return item;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(body)); };
   try {
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
     if (url.pathname === '/' || url.pathname === '/health') {
       let total = 0, catalogs = 0;
       for (const st of states.values()) { if (st.chunks.length) catalogs++; total += st.chunks.reduce((n, c) => n + c.length, 0); }
       return send(200, { ok: true, service: 'Top Portugal', catalogs, items: total,
         tmdbConfigured: Boolean(process.env.TMDB_API_KEY) });
     }
-    if (url.pathname === '/manifest.json') { await loadProviders();
+    if (url.pathname === '/manifest.json') { loadProviders(); // never block install on TMDB
       const proto = req.headers['x-forwarded-proto'] || 'http';
       return send(200, manifest(`${proto}://${req.headers.host}`));
     }
@@ -245,8 +269,9 @@ const server = http.createServer(async (req, res) => {
     }
     m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
     if (m) {
-      const item = byId.get(decodeURIComponent(m[2]));
-      if (!item || item.type !== m[1]) return send(404, { meta: null });
+      let item = byId.get(decodeURIComponent(m[2]));
+      if (!item || item.type !== m[1]) item = await metaFallback(m[1], decodeURIComponent(m[2]));
+      if (!item) return send(404, { meta: null });
       const meta = { ...item }; delete meta.tmdbId;
       if (item.type === 'series') meta.videos = await seriesVideos(item);
       return send(200, { meta });
