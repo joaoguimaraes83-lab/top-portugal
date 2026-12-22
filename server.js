@@ -28,13 +28,12 @@ const SERVICES = [
   { slug: 'filmin', name: 'Filmin', providers: '63|64' },
   { slug: 'mubi', name: 'MUBI', providers: '11' },
   { slug: 'crunchyroll', name: 'Crunchyroll', providers: '283' },
-  { slug: 'pluto', name: 'Pluto TV', providers: '300' },
   { slug: 'curiosity', name: 'Curiosity Stream', providers: '190' },
   { slug: 'rakuten', name: 'Rakuten TV', providers: '35' },
+  // IDs resolvidos por nome no arranque (provider PT do TMDB/JustWatch).
+  { slug: 'rtpplay', name: 'RTP Play', providers: '', match: /^rtp ?play$/i },
+  { slug: 'opto-sic', name: 'OPTO SIC', providers: '', match: /^opto sic$/i },
 ];
-// Lojas de aluguer/compra e canais duplicados ficam de fora da descoberta.
-const EXCLUDE_IDS = new Set([2, 3, 10, 192, 15, 2303]); // Apple Store, Google Play, Amazon Video, YouTube, Hulu, Paramount+
-const EXCLUDE_NAME = /Amazon Channel|Apple TV Channel|Roku Premium Channel/i;
 
 const GENRES = { 28:'Ação',12:'Aventura',16:'Animação',35:'Comédia',80:'Crime',99:'Documentário',
   18:'Drama',10751:'Família',14:'Fantasia',36:'História',27:'Terror',10402:'Música',9648:'Mistério',
@@ -42,38 +41,32 @@ const GENRES = { 28:'Ação',12:'Aventura',16:'Animação',35:'Comédia',80:'Cri
   10759:'Ação e Aventura',10762:'Crianças',10763:'Notícias',10764:'Reality',10765:'Ficção Científica e Fantasia',
   10766:'Novela',10767:'Talk Show',10768:'Guerra e Política' };
 
-let catalogDefs = [];
-function rebuildCatalogs(services) {
-  catalogDefs = [];
-  for (const s of services) {
-    catalogDefs.push({ service: s, type: 'movie', id: `top-${s.slug}-filmes`, name: `${s.name} Filmes Portugal` });
-    catalogDefs.push({ service: s, type: 'series', id: `top-${s.slug}-series`, name: `${s.name} Séries Portugal` });
-  }
+const catalogDefs = [];
+for (const sv of SERVICES) {
+  catalogDefs.push({ service: sv, type: 'movie', id: `top-${sv.slug}-filmes`, name: `${sv.name} Filmes Portugal` });
+  catalogDefs.push({ service: sv, type: 'series', id: `top-${sv.slug}-series`, name: `${sv.name} Séries Portugal` });
 }
-rebuildCatalogs(SERVICES);
-const slugify = n => n.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-  .replace(/\+/g, 'plus').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-// Descobre todos os outros servicos com presenca em PT no TMDB e junta-os
-// depois dos principais. Corre uma vez por arranque (cache no processo).
-let providersLoaded = null;
+// So servicos reais em Portugal (lista fechada, 13 servicos = 26 catalogos).
+// Sem descoberta automatica: servicos estrangeiros obscuros e Pluto TV
+// (catalogo vazio em PT) ficam de fora. RTP Play e OPTO SIC tem o ID do
+// provider resolvido por nome, uma vez por arranque.
+let providersLoaded = null, providersFailAt = 0;
 function loadProviders() {
   if (providersLoaded) return providersLoaded;
+  if (Date.now() - providersFailAt < 5 * 60 * 1000) return Promise.resolve(0);
   providersLoaded = (async () => {
-    const known = new Set(SERVICES.flatMap(s => s.providers.split('|').map(Number)));
-    const found = new Map();
+    const pending = SERVICES.filter(sv => !sv.providers && sv.match);
+    if (!pending.length) return 0;
     for (const kind of ['movie', 'tv']) {
       const d = await tmdb(`/watch/providers/${kind}`, { watch_region: 'PT' });
-      for (const p of (d && d.results) || []) {
-        if (known.has(p.provider_id) || EXCLUDE_IDS.has(p.provider_id)) continue;
-        if (EXCLUDE_NAME.test(p.provider_name)) continue;
-        if (!found.has(p.provider_id)) found.set(p.provider_id, p);
-      }
+      for (const pr of (d && d.results) || [])
+        for (const sv of pending)
+          if (!sv.providers && sv.match.test(pr.provider_name)) sv.providers = String(pr.provider_id);
+      if (pending.every(sv => sv.providers)) break;
     }
-    const extra = [...found.values()]
-      .sort((a, b) => (a.display_priority ?? 999) - (b.display_priority ?? 999))
-      .map(p => ({ slug: slugify(p.provider_name), name: p.provider_name, providers: String(p.provider_id) }));
-    if (extra.length) { rebuildCatalogs([...SERVICES, ...extra]); console.log('servicos PT:', SERVICES.length + extra.length); }
-    return extra.length;
+    console.log('providers PT resolvidos:', pending.map(sv => sv.slug + '=' + (sv.providers || '?')).join(' '));
+    if (pending.some(sv => !sv.providers)) { providersLoaded = null; providersFailAt = Date.now(); } // tenta outra vez daqui a 5 min
+    return pending.filter(sv => sv.providers).length;
   })().catch(e => { console.log('providers', e.message); providersLoaded = null; return 0; });
   return providersLoaded;
 }
@@ -138,6 +131,7 @@ function toMeta(def, it, imdb) {
 
 // Constroi blocos ate ao indice pedido (inclusive) ou ate o TMDB acabar.
 async function ensureChunk(def, idx) {
+  if (!def.service.providers) { await loadProviders(); if (!def.service.providers) return []; }
   const st = stateFor(def);
   while (st.chunks.length <= idx && st.nextPage <= st.totalPages) {
     if (st.lock) { await st.lock; continue; }
@@ -191,7 +185,7 @@ async function seriesVideos(m) {
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.3.1', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.4.0', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
@@ -279,4 +273,4 @@ const server = http.createServer(async (req, res) => {
     send(404, { error: 'not found' });
   } catch (e) { console.log(e); send(500, { error: String(e.message || e) }); }
 });
-server.listen(PORT, () => { console.log('Top Portugal on', PORT); });
+server.listen(PORT, () => { console.log('Top Portugal on', PORT); loadProviders(); });
