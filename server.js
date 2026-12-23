@@ -12,9 +12,13 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const PORT = process.env.PORT || 7000;
+const PORT = (() => { const p = Number(process.env.PORT || 7000);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : 7000; })();
 const TTL = 12 * 60 * 60 * 1000;
 const PAGE = 100; // itens por pedido de catalogo (skip avanca de 100 em 100)
+const MAX_SKIP = 10000; // teto do discover TMDB: 500 paginas x 20 itens
+const FAIL_BACKOFF = 30 * 1000; // apos falha TMDB, nao martelar o upstream
+const MAX_CACHE = 20000; // teto byId/imdbCache (evita crescimento sem fim)
 
 // Servicos principais em Portugal, por ordem. Hulu e Paramount+ sairam:
 // nao operam diretamente em PT (conteudo via Disney+ e SkyShowtime).
@@ -54,54 +58,131 @@ let providersLoaded = null, providersFailAt = 0;
 function loadProviders() {
   if (providersLoaded) return providersLoaded;
   if (Date.now() - providersFailAt < 5 * 60 * 1000) return Promise.resolve(0);
-  providersLoaded = (async () => {
+  const p = (async () => {
     const pending = SERVICES.filter(sv => !sv.providers && sv.match);
     if (!pending.length) return 0;
     for (const kind of ['movie', 'tv']) {
       const d = await tmdb(`/watch/providers/${kind}`, { watch_region: 'PT' });
-      for (const pr of (d && d.results) || [])
+      if (!d) throw new Error('providers unavailable');
+      for (const pr of Array.isArray(d.results) ? d.results : [])
         for (const sv of pending)
-          if (!sv.providers && sv.match.test(pr.provider_name)) sv.providers = String(pr.provider_id);
+          if (!sv.providers && typeof pr.provider_name === 'string' && sv.match.test(pr.provider_name)
+              && Number.isInteger(pr.provider_id)) sv.providers = String(pr.provider_id);
       if (pending.every(sv => sv.providers)) break;
     }
     console.log('providers PT resolvidos:', pending.map(sv => sv.slug + '=' + (sv.providers || '?')).join(' '));
-    if (pending.some(sv => !sv.providers)) { providersLoaded = null; providersFailAt = Date.now(); } // tenta outra vez daqui a 5 min
-    return pending.filter(sv => sv.providers).length;
-  })().catch(e => { console.log('providers', e.message); providersLoaded = null; return 0; });
-  return providersLoaded;
+    if (pending.some(sv => !sv.providers)) throw new Error('providers unresolved');
+    return pending.length;
+  })().catch(e => {
+    // Falha (incl. excecao) entra sempre em backoff de 5 min: sem isto, cada
+    // pedido repetia as chamadas ao TMDB sem limite.
+    console.log('providers', e.message);
+    providersFailAt = Date.now();
+    if (providersLoaded === p) providersLoaded = null;
+    return 0;
+  });
+  providersLoaded = p;
+  return p;
 }
 
 // Estado por catalogo: blocos de PAGE itens construidos em sequencia a partir
 // das paginas do TMDB discover (20 por pagina), sem duplicados nem buracos.
-const states = new Map(); // def.id -> {at, chunks:[], nextPage, totalPages, seen:Set, lock}
+// buffer = candidatos de uma pagina ainda nao usados (antes eram deitados
+// fora ao fechar um bloco a meio da pagina); pending = metas ja mapeadas
+// para o bloco seguinte (blocos tem sempre PAGE itens, excepto o ultimo,
+// para o skip nao repetir nem saltar itens).
+const states = new Map(); // def.id -> {at, chunks, nextPage, totalPages, seen, lock, buffer, pending, exhausted, failAt}
 const byId = new Map();
-const imdbCache = new Map(); // "movie:123" -> "tt..." | null
+const imdbCache = new Map(); // "movie:123" -> "tt..." | null (so respostas definitivas)
+const seriesCache = new Map(); // tmdbId -> {at, videos}
+
+function cacheSet(map, k, v, cap = MAX_CACHE) {
+  if (map.has(k)) map.delete(k);
+  map.set(k, v);
+  while (map.size > cap) map.delete(map.keys().next().value); // FIFO
+}
 
 function stateFor(def) {
   let st = states.get(def.id);
-  if (!st || Date.now() - st.at > TTL) {
-    st = { at: Date.now(), chunks: [], nextPage: 1, totalPages: Infinity, seen: new Set(), lock: null };
+  // Nao substituir um estado expirado enquanto um bloco esta a ser construido:
+  // dois construtores em paralelo duplicavam chamadas e itens.
+  if (!st || (Date.now() - st.at > TTL && !st.lock)) {
+    st = { at: Date.now(), chunks: [], nextPage: 1, totalPages: Infinity,
+      seen: new Set(), lock: null, buffer: [], pending: [], exhausted: false, failAt: 0 };
     states.set(def.id, st);
   }
   return st;
 }
 
+// Limite global de chamadas TMDB em simultaneo: 26 catalogos x 10 mapeamentos
+// IMDb podiam disparar centenas de pedidos de uma vez (429 / ban temporario).
+let tmdbActive = 0;
+const tmdbQueue = [];
+function tmdbAcquire() {
+  if (tmdbActive < 20) { tmdbActive++; return Promise.resolve(true); }
+  if (tmdbQueue.length >= 200) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const waiter = { settled: false, wake: ok => {
+      if (waiter.settled) return;
+      waiter.settled = true; clearTimeout(waiter.timer); resolve(ok);
+    } };
+    waiter.timer = setTimeout(() => {
+      const i = tmdbQueue.indexOf(waiter);
+      if (i >= 0) tmdbQueue.splice(i, 1);
+      waiter.wake(false);
+    }, 15000);
+    tmdbQueue.push(waiter);
+  });
+}
+function tmdbRelease() {
+  const next = tmdbQueue.shift();
+  if (next) next.wake(true); // o lugar passa directamente para quem espera
+  else tmdbActive--;
+}
+
+async function readJson(r, capBytes) {
+  const len = Number(r.headers && r.headers.get && r.headers.get('content-length'));
+  if (len > capBytes) return null;
+  if (r.body && typeof r.body.getReader === 'function') {
+    const reader = r.body.getReader();
+    const chunks = []; let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > capBytes) { try { await reader.cancel(); } catch {} return null; }
+      chunks.push(Buffer.from(value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  }
+  const text = await r.text();
+  if (text.length > capBytes) return null;
+  return JSON.parse(text);
+}
+
 async function tmdb(pathname, params) {
   const key = process.env.TMDB_API_KEY;
   if (!key) return null;
-  const qs = new URLSearchParams({ api_key: key, language: 'pt-PT', ...params });
-  const r = await fetch(`https://api.themoviedb.org/3${pathname}?${qs}`, { signal: AbortSignal.timeout(10000) }).catch(() => null);
-  if (!r) { console.log('TMDB timeout', pathname); return null; }
-  if (!r.ok) { console.log('TMDB', pathname, r.status); return null; }
-  return r.json();
+  if (!await tmdbAcquire()) { console.log('TMDB queue full', pathname); return null; }
+  try {
+    const qs = new URLSearchParams({ api_key: key, language: 'pt-PT', ...params });
+    // redirect:'error' - a chave vai na query; um redirect nao a pode levar
+    // para outro host. Nunca registar a URL completa (contem a chave).
+    const r = await fetch(`https://api.themoviedb.org/3${pathname}?${qs}`,
+      { signal: AbortSignal.timeout(10000), redirect: 'error' }).catch(() => null);
+    if (!r) { console.log('TMDB timeout', pathname); return null; }
+    if (!r.ok) { console.log('TMDB', pathname, r.status); return null; }
+    return await readJson(r, 5 * 1024 * 1024).catch(() => null);
+  } finally { tmdbRelease(); }
 }
 
 async function imdbId(type, tmdbId) {
   const k = `${type}:${tmdbId}`;
   if (imdbCache.has(k)) return imdbCache.get(k);
   const d = await tmdb(`/${type === 'movie' ? 'movie' : 'tv'}/${tmdbId}/external_ids`, {});
-  const imdb = (d && d.imdb_id) || null;
-  imdbCache.set(k, imdb);
+  if (!d) return undefined; // falha transitoria: nem cache nem descarte do item
+  const imdb = typeof d.imdb_id === 'string' && /^tt\d+$/.test(d.imdb_id) ? d.imdb_id : null;
+  cacheSet(imdbCache, k, imdb);
   return imdb;
 }
 
@@ -114,57 +195,94 @@ async function mapLimit(items, limit, fn) {
 }
 
 function toMeta(def, it, imdb) {
-  const date = it.release_date || it.first_air_date || '';
+  const date = typeof (it.release_date || it.first_air_date) === 'string'
+    && /^\d{4}-\d{2}-\d{2}$/.test(it.release_date || it.first_air_date)
+    ? (it.release_date || it.first_air_date) : '';
   return {
     id: imdb || `tmdb:${it.id}`, tmdbId: it.id, type: def.type,
-    name: it.title || it.name || '',
-    poster: 'https://image.tmdb.org/t/p/w500' + it.poster_path,
+    name: typeof (it.title || it.name) === 'string' ? (it.title || it.name) : '',
+    poster: typeof it.poster_path === 'string' && it.poster_path
+      ? 'https://image.tmdb.org/t/p/w500' + it.poster_path : undefined,
     posterShape: 'poster',
-    background: it.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + it.backdrop_path : undefined,
-    description: it.overview || undefined,
+    background: typeof it.backdrop_path === 'string' && it.backdrop_path
+      ? 'https://image.tmdb.org/t/p/w1280' + it.backdrop_path : undefined,
+    description: typeof it.overview === 'string' && it.overview ? it.overview : undefined,
     releaseInfo: date ? date.slice(0, 4) : undefined,
     released: date ? date + 'T00:00:00.000Z' : undefined,
-    imdbRating: it.vote_average ? it.vote_average.toFixed(1) : undefined,
-    genres: (it.genre_ids || []).map(g => GENRES[g]).filter(Boolean),
+    imdbRating: typeof it.vote_average === 'number' && it.vote_average
+      ? it.vote_average.toFixed(1) : undefined,
+    genres: (Array.isArray(it.genre_ids) ? it.genre_ids : []).map(g => GENRES[g]).filter(Boolean),
   };
+}
+
+// Constroi um bloco. Falha do TMDB lanca erro SEM avancar paginas nem fechar
+// bloco: antes, um 429/timeout marcava totalPages=0 e o catalogo ficava
+// truncado/vazio durante as 12h da cache.
+async function buildChunk(def, st) {
+  const kind = def.type === 'movie' ? 'movie' : 'tv';
+  while (st.pending.length < PAGE && !st.exhausted) {
+    if (!st.buffer.length) {
+      if (st.nextPage > st.totalPages) { st.exhausted = true; break; }
+      const d = await tmdb(`/discover/${kind}`, {
+        watch_region: 'PT',
+        with_watch_providers: def.service.providers,
+        watch_monetization_types: 'flatrate|free|ads',
+        sort_by: 'popularity.desc',
+        include_adult: 'false',
+        page: String(st.nextPage),
+      });
+      if (!d || !Array.isArray(d.results) || typeof d.total_pages !== 'number')
+        throw new Error('TMDB discover unavailable');
+      st.totalPages = Math.min(Math.max(d.total_pages, 0), 500);
+      st.nextPage++;
+      if (!d.results.length) { st.exhausted = true; break; }
+      for (const it of d.results) {
+        if (!it || !Number.isInteger(it.id) || typeof it.poster_path !== 'string'
+            || !it.poster_path || st.seen.has(it.id)) continue;
+        st.seen.add(it.id); st.buffer.push(it);
+      }
+      continue;
+    }
+    // Mapear um pouco mais do que falta: itens sem ID IMDb sao descartados
+    // (addons de fontes/legendas so conhecem tt...), o excedente fica em
+    // pending para o bloco seguinte em vez de encolher este bloco.
+    const batch = st.buffer.splice(0, (PAGE - st.pending.length) + 15);
+    const mapped = await mapLimit(batch, 10,
+      async it => ({ it, imdb: await imdbId(def.type, it.id) }));
+    const metas = mapped.filter(x => x.imdb)
+      .map(x => toMeta(def, x.it, x.imdb));
+    for (const m of metas) cacheSet(byId, m.id, m);
+    st.pending.push(...metas);
+    const failed = mapped.filter(x => x.imdb === undefined).map(x => x.it);
+    if (failed.length) { // TMDB falhou a meio: repor e tentar depois do backoff
+      st.buffer.unshift(...failed);
+      throw new Error('TMDB external_ids unavailable');
+    }
+  }
+  if (st.pending.length >= PAGE || (st.exhausted && st.pending.length)) {
+    st.chunks.push(st.pending.splice(0, PAGE));
+    console.log(def.id, 'bloco', st.chunks.length - 1,
+      st.chunks[st.chunks.length - 1].length, 'totalPages', st.totalPages);
+  }
+  st.failAt = 0;
 }
 
 // Constroi blocos ate ao indice pedido (inclusive) ou ate o TMDB acabar.
 async function ensureChunk(def, idx) {
+  if (!Number.isInteger(idx) || idx < 0 || idx > MAX_SKIP / PAGE) return [];
   if (!def.service.providers) { await loadProviders(); if (!def.service.providers) return []; }
   const st = stateFor(def);
-  while (st.chunks.length <= idx && st.nextPage <= st.totalPages) {
-    if (st.lock) { await st.lock; continue; }
-    st.lock = (async () => {
-      const kind = def.type === 'movie' ? 'movie' : 'tv';
-      const items = [];
-      while (items.length < PAGE && st.nextPage <= st.totalPages) {
-        const d = await tmdb(`/discover/${kind}`, {
-          watch_region: 'PT',
-          with_watch_providers: def.service.providers,
-          watch_monetization_types: 'flatrate|free|ads',
-          sort_by: 'popularity.desc',
-          include_adult: 'false',
-          page: String(st.nextPage),
-        });
-        if (!d || !d.results) { st.totalPages = 0; break; }
-        st.totalPages = Math.min(d.total_pages || 0, 500);
-        st.nextPage++;
-        for (const it of d.results) {
-          if (!it.poster_path || st.seen.has(it.id)) continue;
-          st.seen.add(it.id); items.push(it);
-          if (items.length >= PAGE) break;
-        }
-        if (!d.results.length) break;
-      }
-      // Drop tmdb:-only items from catalogs: stream/subtitle addons key on
-      // tt ids, so those posters open with no sources (52/2256 live).
-      const metas = (await mapLimit(items, 10, async it => toMeta(def, it, await imdbId(def.type, it.id)))).filter(m => m.id.startsWith('tt'));
-      for (const m of metas) if (!byId.has(m.id)) byId.set(m.id, m);
-      st.chunks.push(metas);
-      console.log(def.id, 'bloco', st.chunks.length - 1, metas.length, 'totalPages', st.totalPages);
-    })();
-    try { await st.lock; } finally { st.lock = null; }
+  while (st.chunks.length <= idx && !st.exhausted) {
+    if (st.lock) { await st.lock.catch(() => {}); continue; }
+    if (Date.now() - st.failAt < FAIL_BACKOFF) return st.chunks[idx] || [];
+    const lock = buildChunk(def, st);
+    st.lock = lock;
+    try { await lock; }
+    catch (e) {
+      st.failAt = Date.now();
+      console.log(def.id, 'build failed:', e.message);
+      return st.chunks[idx] || [];
+    } finally { if (st.lock === lock) st.lock = null; }
   }
   return st.chunks[idx] || [];
 }
@@ -172,22 +290,34 @@ async function ensureChunk(def, idx) {
 const preview = m => { const { tmdbId, released, ...rest } = m; return rest; };
 
 async function seriesVideos(m) {
+  const hit = seriesCache.get(m.tmdbId);
+  if (hit && Date.now() - hit.at < TTL) return hit.videos;
   const d = await tmdb(`/tv/${m.tmdbId}`, {});
-  if (!d || !d.seasons) return undefined;
+  if (!d || !Array.isArray(d.seasons)) return undefined; // falha nao fica em cache
   const videos = [];
   for (const s of d.seasons) {
-    if (!s.season_number || !s.episode_count) continue;
+    if (!s || !Number.isInteger(s.season_number) || s.season_number < 1
+        || !Number.isInteger(s.episode_count) || s.episode_count < 1) continue;
     for (let ep = 1; ep <= s.episode_count && videos.length < 2500 /* was 600: truncated Conan/Doraemon/SVU */; ep++)
       videos.push({ id: `${m.id}:${s.season_number}:${ep}`, title: `Episódio ${ep}`,
         season: s.season_number, episode: ep,
-        released: s.air_date ? s.air_date + 'T00:00:00.000Z' : m.released });
+        released: typeof s.air_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.air_date)
+          ? s.air_date + 'T00:00:00.000Z' : m.released });
   }
-  return videos.length ? videos : undefined;
+  const out = videos.length ? videos : undefined;
+  cacheSet(seriesCache, m.tmdbId, { at: Date.now(), videos: out }, 1000);
+  return out;
 }
+
+// So anunciar icones que existem mesmo em disco: rtpplay/opto-sic nao tem
+// ficheiro e o manifest apontava para um 404; caem para o icone geral.
+const ICONS = new Set([...SERVICES.map(s => s.slug), 'top-portugal', 'top-portugal-bg']
+  .filter(slug => fs.existsSync(path.join(__dirname, 'icons', slug + '.png'))));
+const iconCache = new Map();
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.4.1', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.4.2', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
@@ -196,41 +326,59 @@ function manifest(base) {
       type: def.type, id: def.id, name: def.name,
       icon: `${base}/icon/${ICONS.has(def.service.slug) ? def.service.slug : 'top-portugal'}.png`,
       logo: `${base}/icon/${ICONS.has(def.service.slug) ? def.service.slug : 'top-portugal'}.png`,
-      extra: [{ name: 'skip', isRequired: false }, { name: 'genre', isRequired: false }],
+      // Sem 'genre': era anunciado mas ignorado, o filtro nao fazia nada.
+      extra: [{ name: 'skip', isRequired: false }],
     })),
     behaviorHints: { configurable: false },
   };
 }
-
-const ICONS = new Set([...SERVICES.map(s => s.slug), 'top-portugal', 'top-portugal-bg']);
-
 
 // Meta must survive restarts: byId only holds catalogs built since boot,
 // so resolve tt/tmdb ids straight from TMDB on a miss.
 async function metaFallback(type, id) {
   const kind = type === 'movie' ? 'movie' : 'tv';
   let tmdbId = null;
-  if (id.startsWith('tmdb:')) tmdbId = +id.slice(5);
-  else if (/^tt\d+$/.test(id)) {
+  const tm = /^tmdb:(\d{1,10})$/.exec(id);
+  if (tm) tmdbId = Number(tm[1]) || null;
+  else if (/^tt\d{7,10}$/.test(id)) {
     const d = await tmdb(`/find/${id}`, { external_source: 'imdb_id' });
-    const hit = d && (kind === 'movie' ? d.movie_results : d.tv_results || [])[0];
-    if (hit) tmdbId = hit.id;
+    const results = d && (kind === 'movie' ? d.movie_results : d.tv_results);
+    const hit = Array.isArray(results) ? results[0] : null;
+    if (hit && Number.isInteger(hit.id)) tmdbId = hit.id;
   }
   if (!tmdbId) return null;
   const d = await tmdb(`/${kind}/${tmdbId}`, { append_to_response: 'external_ids' });
-  if (!d) return null;
-  const def = { type };
-  const item = toMeta(def, { ...d, genre_ids: (d.genres || []).map(g => g.id) },
-    (d.external_ids && d.external_ids.imdb_id) || (id.startsWith('tt') ? id : null));
-  byId.set(item.id, item);
+  if (!d || !Number.isInteger(d.id)) return null;
+  const item = toMeta({ type },
+    { ...d, genre_ids: (Array.isArray(d.genres) ? d.genres : []).map(g => g && g.id) },
+    (d.external_ids && typeof d.external_ids.imdb_id === 'string'
+      && /^tt\d+$/.test(d.external_ids.imdb_id) && d.external_ids.imdb_id)
+      || (id.startsWith('tt') ? id : null));
+  cacheSet(byId, item.id, item);
   return item;
 }
 
+const safeDecode = s => { try { return decodeURIComponent(s); } catch { return null; } };
+
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(body)); };
+  const send = (code, body, cache = 'no-store') => {
+    if (res.headersSent) return;
+    const payload = JSON.stringify(body);
+    res.writeHead(code, { 'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': cache });
+    res.end(req.method === 'HEAD' ? undefined : payload);
+  };
   try {
-    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
+    const url = new URL(req.url, 'http://x');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
+        'Access-Control-Allow-Headers': '*' });
+      return res.end();
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD')
+      return send(405, { error: 'method not allowed' });
     if (url.pathname === '/' || url.pathname === '/health') {
       let total = 0, catalogs = 0;
       for (const st of states.values()) { if (st.chunks.length) catalogs++; total += st.chunks.reduce((n, c) => n + c.length, 0); }
@@ -238,41 +386,65 @@ const server = http.createServer(async (req, res) => {
         tmdbConfigured: Boolean(process.env.TMDB_API_KEY) });
     }
     if (url.pathname === '/manifest.json') { loadProviders(); // never block install on TMDB
-      const proto = req.headers['x-forwarded-proto'] || 'http';
-      return send(200, manifest(`${proto}://${req.headers.host}`));
+      const proto = ['http', 'https'].includes(req.headers['x-forwarded-proto'])
+        ? req.headers['x-forwarded-proto'] : 'http';
+      const host = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(req.headers.host || '')
+        || /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/.test(req.headers.host || '')
+        ? req.headers.host : 'localhost';
+      return send(200, manifest(`${proto}://${host}`), 'public, max-age=300');
     }
     let m = url.pathname.match(/^\/icon\/([a-z-]+)\.png$/);
     if (m && ICONS.has(m[1])) {
-      const file = path.join(__dirname, 'icons', m[1] + '.png');
-      if (fs.existsSync(file)) {
-        res.writeHead(200, { 'Content-Type': 'image/png', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=86400' });
-        return res.end(fs.readFileSync(file));
+      if (!iconCache.has(m[1])) {
+        try { iconCache.set(m[1], fs.readFileSync(path.join(__dirname, 'icons', m[1] + '.png'))); }
+        catch { return send(404, { error: 'icon not found' }); }
       }
-      return send(404, { error: 'icon not found' });
+      const buf = iconCache.get(m[1]);
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': buf.length,
+        'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'public, max-age=86400' });
+      return res.end(req.method === 'HEAD' ? undefined : buf);
     }
-    // Nuvio junta extras ao pedido: /catalog/movie/<id>/genre=....json - aceitar e ignorar,
-    // excepto skip, que pagina todo o conteudo (blocos de PAGE itens).
+    // Nuvio junta extras ao pedido: /catalog/movie/<id>/skip=100.json
     m = url.pathname.match(/^\/catalog\/(movie|series)\/([a-z0-9-]+)(?:\/([^/]+))?\.json$/);
     if (m) {
-      await loadProviders(); const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
+      const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
       if (!def) return send(404, { metas: [] });
-      const skipM = (m[3] || '').match(/skip=(\d+)/);
-      const skip = skipM ? +skipM[1] : 0;
+      const rawSkip = m[3] ? new URLSearchParams(m[3]).get('skip') : null;
+      const skip = rawSkip && /^\d{1,7}$/.test(rawSkip) ? Number(rawSkip) : 0;
+      if (skip > MAX_SKIP) return send(200, { metas: [] });
       const idx = Math.floor(skip / PAGE);
       let metas = (await ensureChunk(def, idx)).slice(skip % PAGE);
-      if (metas.length < PAGE) metas = metas.concat(await ensureChunk(def, idx + 1)).slice(0, PAGE);
-      return send(200, { metas: metas.map(preview) });
+      if (metas.length < PAGE && (skip % PAGE) !== 0)
+        metas = metas.concat(await ensureChunk(def, idx + 1)).slice(0, PAGE);
+      return send(200, { metas: metas.map(preview) }, 'public, max-age=300');
     }
     m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
     if (m) {
-      let item = byId.get(decodeURIComponent(m[2]));
-      if (!item || item.type !== m[1]) item = await metaFallback(m[1], decodeURIComponent(m[2]));
+      const id = safeDecode(m[2]);
+      if (!id || id.length > 64) return send(404, { meta: null });
+      let item = byId.get(id);
+      if (!item || item.type !== m[1]) item = await metaFallback(m[1], id);
       if (!item) return send(404, { meta: null });
       const meta = { ...item }; delete meta.tmdbId;
       if (item.type === 'series') meta.videos = await seriesVideos(item);
-      return send(200, { meta });
+      return send(200, { meta }, 'public, max-age=300');
     }
     send(404, { error: 'not found' });
-  } catch (e) { console.log(e); send(500, { error: String(e.message || e) }); }
+  } catch (e) {
+    console.log('error', e && e.message);
+    send(500, { error: 'internal error' }); // nunca devolver detalhe interno
+  }
 });
-server.listen(PORT, () => { console.log('Top Portugal on', PORT); loadProviders(); });
+server.headersTimeout = 10000;
+server.requestTimeout = 30000;
+server.keepAliveTimeout = 5000;
+// Libertar estados expirados mesmo sem pedidos novos a esse catalogo.
+setInterval(() => {
+  for (const [id, st] of states)
+    if (Date.now() - st.at > TTL && !st.lock) states.delete(id);
+}, 30 * 60 * 1000).unref();
+
+if (require.main === module)
+  server.listen(PORT, () => { console.log('Top Portugal on', PORT); loadProviders(); });
+module.exports = { server, catalogDefs, ensureChunk, metaFallback, states, byId, imdbCache };
