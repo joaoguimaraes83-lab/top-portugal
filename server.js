@@ -157,7 +157,9 @@ async function ensureChunk(def, idx) {
         }
         if (!d.results.length) break;
       }
-      const metas = await mapLimit(items, 10, async it => toMeta(def, it, await imdbId(def.type, it.id)));
+      // Drop tmdb:-only items from catalogs: stream/subtitle addons key on
+      // tt ids, so those posters open with no sources (52/2256 live).
+      const metas = (await mapLimit(items, 10, async it => toMeta(def, it, await imdbId(def.type, it.id)))).filter(m => m.id.startsWith('tt'));
       for (const m of metas) if (!byId.has(m.id)) byId.set(m.id, m);
       st.chunks.push(metas);
       console.log(def.id, 'bloco', st.chunks.length - 1, metas.length, 'totalPages', st.totalPages);
@@ -175,7 +177,7 @@ async function seriesVideos(m) {
   const videos = [];
   for (const s of d.seasons) {
     if (!s.season_number || !s.episode_count) continue;
-    for (let ep = 1; ep <= s.episode_count && videos.length < 600; ep++)
+    for (let ep = 1; ep <= s.episode_count && videos.length < 2500 /* was 600: truncated Conan/Doraemon/SVU */; ep++)
       videos.push({ id: `${m.id}:${s.season_number}:${ep}`, title: `Episódio ${ep}`,
         season: s.season_number, episode: ep,
         released: s.air_date ? s.air_date + 'T00:00:00.000Z' : m.released });
@@ -185,7 +187,7 @@ async function seriesVideos(m) {
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.4.0', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.4.1', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
