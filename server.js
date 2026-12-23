@@ -203,11 +203,12 @@ function toMeta(def, it, imdb) {
     ? (it.release_date || it.first_air_date) : '';
   return {
     id: imdb || `tmdb:${it.id}`, tmdbId: it.id, type: def.type,
-    name: typeof (it.title || it.name) === 'string' ? (it.title || it.name) : '',
-    poster: typeof it.poster_path === 'string' && it.poster_path
+    name: typeof (it.title || it.name || it.original_title || it.original_name) === 'string'
+      ? (it.title || it.name || it.original_title || it.original_name) : '',
+    poster: typeof it.poster_path === 'string' && /^\/[\w.\-]+$/.test(it.poster_path)
       ? 'https://image.tmdb.org/t/p/w500' + it.poster_path : undefined,
     posterShape: 'poster',
-    background: typeof it.backdrop_path === 'string' && it.backdrop_path
+    background: typeof it.backdrop_path === 'string' && /^\/[\w.\-]+$/.test(it.backdrop_path)
       ? 'https://image.tmdb.org/t/p/w1280' + it.backdrop_path : undefined,
     description: typeof it.overview === 'string' && it.overview ? it.overview : undefined,
     releaseInfo: date ? date.slice(0, 4) : undefined,
@@ -281,6 +282,12 @@ async function ensureChunk(def, idx) {
   // next scroll request picks up further chunks instead of hanging.
   const deadline = Date.now() + 9000;
   while (st.chunks.length <= idx && !st.exhausted) {
+    // Audit 2026-12-23: the deadline was only checked while WAITING on
+    // another request's lock. The request that owned the building looped
+    // chunk after chunk itself (skip=10000 built 28+ chunks inside one
+    // request, past requestTimeout). Check it before building each chunk;
+    // continue in background (capped) and answer with what exists.
+    if (Date.now() >= deadline) { kickBackground(def, st, idx); return st.chunks[idx] || []; }
     if (st.lock) {
       const left = deadline - Date.now();
       if (left <= 0) return st.chunks[idx] || [];
@@ -302,6 +309,23 @@ async function ensureChunk(def, idx) {
   return st.chunks[idx] || [];
 }
 
+// Build further chunks without holding a client request open. Capped at
+// 20 chunks per run so one deep skip cannot hammer TMDB unboundedly;
+// the next scroll request kicks it again.
+function kickBackground(def, st, idx) {
+  if (st.bg || st.exhausted) return;
+  st.bg = (async () => {
+    for (let built = 0; built < 20 && st.chunks.length <= idx && !st.exhausted; built++) {
+      if (st.lock) { await st.lock.catch(() => {}); continue; }
+      if (Date.now() - st.failAt < FAIL_BACKOFF) break;
+      const lock = buildChunk(def, st);
+      st.lock = lock;
+      try { await lock; } catch (e) { st.failAt = Date.now(); console.log(def.id, 'bg build failed:', e.message); break; }
+      finally { if (st.lock === lock) st.lock = null; }
+    }
+  })().catch(() => {}).finally(() => { st.bg = null; });
+}
+
 const preview = m => { const { tmdbId, released, ...rest } = m; return rest; };
 
 async function seriesVideos(m) {
@@ -311,7 +335,7 @@ async function seriesVideos(m) {
   if (!d || !Array.isArray(d.seasons)) return undefined; // falha nao fica em cache
   const videos = [];
   for (const s of d.seasons) {
-    if (!s || !Number.isInteger(s.season_number) || s.season_number < 1
+    if (!s || !Number.isInteger(s.season_number) || s.season_number < 1 || s.season_number > 100
         || !Number.isInteger(s.episode_count) || s.episode_count < 1) continue;
     for (let ep = 1; ep <= s.episode_count && videos.length < 2500 /* was 600: truncated Conan/Doraemon/SVU */; ep++)
       videos.push({ id: `${m.id}:${s.season_number}:${ep}`, title: `Episódio ${ep}`,
@@ -332,7 +356,7 @@ const iconCache = new Map();
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.4.4', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.4.5', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
@@ -367,6 +391,13 @@ async function metaFallback(type, id) {
   // Audit: meta/movie/tt0000000 returned a real unrelated TMDB title.
   // A tt id must round-trip to the same imdb_id, else it does not exist.
   if (id.startsWith('tt') && (!d.external_ids || d.external_ids.imdb_id !== id)) return null;
+  // pt-PT overview is empty for many niche titles (audit 2026-12-23:
+  // 51/54 Curiosity filmes, 48/94 Crunchyroll filmes). Meta at least
+  // should not open blank: fall back to the English overview.
+  if (!d.overview) {
+    const en = await tmdb(`/${kind}/${tmdbId}`, { language: 'en-US' });
+    if (en && typeof en.overview === 'string' && en.overview) d.overview = en.overview;
+  }
   const item = toMeta({ type },
     { ...d, genre_ids: (Array.isArray(d.genres) ? d.genres : []).map(g => g && g.id) },
     (d.external_ids && typeof d.external_ids.imdb_id === 'string'
@@ -445,6 +476,11 @@ const server = http.createServer(async (req, res) => {
       if (!id || id.length > 64 || /^tt0+$/.test(id)) return send(404, { meta: null });
       let item = byId.get(id);
       if (!item || item.type !== m[1]) item = await metaFallback(m[1], id);
+      else if (!item.description && !item.descTried) {
+        item.descTried = true; // one TMDB round-trip, not one per open
+        const filled = await metaFallback(m[1], id).catch(() => null);
+        if (filled && filled.description) item = filled;
+      }
       if (!item) return send(404, { meta: null });
       const meta = { ...item }; delete meta.tmdbId;
       if (item.type === 'series') meta.videos = await seriesVideos(item);
