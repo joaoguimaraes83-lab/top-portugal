@@ -181,7 +181,10 @@ async function imdbId(type, tmdbId) {
   if (imdbCache.has(k)) return imdbCache.get(k);
   const d = await tmdb(`/${type === 'movie' ? 'movie' : 'tv'}/${tmdbId}/external_ids`, {});
   if (!d) return undefined; // falha transitoria: nem cache nem descarte do item
-  const imdb = typeof d.imdb_id === 'string' && /^tt\d+$/.test(d.imdb_id) ? d.imdb_id : null;
+  // TMDB junk entries carry placeholder imdb_id tt0000000 (audit: meta
+  // returned a real unrelated title for it, round-trip check passed).
+  const imdb = typeof d.imdb_id === 'string' && /^tt\d+$/.test(d.imdb_id)
+    && !/^tt0+$/.test(d.imdb_id) ? d.imdb_id : null;
   cacheSet(imdbCache, k, imdb);
   return imdb;
 }
@@ -329,7 +332,7 @@ const iconCache = new Map();
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.4.3', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.4.4', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
@@ -352,7 +355,7 @@ async function metaFallback(type, id) {
   let tmdbId = null;
   const tm = /^tmdb:(\d{1,10})$/.exec(id);
   if (tm) tmdbId = Number(tm[1]) || null;
-  else if (/^tt\d{7,10}$/.test(id)) {
+  else if (/^tt\d{7,10}$/.test(id) && !/^tt0+$/.test(id)) {
     const d = await tmdb(`/find/${id}`, { external_source: 'imdb_id' });
     const results = d && (kind === 'movie' ? d.movie_results : d.tv_results);
     const hit = Array.isArray(results) ? results[0] : null;
@@ -367,7 +370,8 @@ async function metaFallback(type, id) {
   const item = toMeta({ type },
     { ...d, genre_ids: (Array.isArray(d.genres) ? d.genres : []).map(g => g && g.id) },
     (d.external_ids && typeof d.external_ids.imdb_id === 'string'
-      && /^tt\d+$/.test(d.external_ids.imdb_id) && d.external_ids.imdb_id)
+      && /^tt\d+$/.test(d.external_ids.imdb_id) && !/^tt0+$/.test(d.external_ids.imdb_id)
+      && d.external_ids.imdb_id)
       || (id.startsWith('tt') ? id : null));
   cacheSet(byId, item.id, item);
   return item;
@@ -426,7 +430,8 @@ const server = http.createServer(async (req, res) => {
       const def = catalogDefs.find(d => d.id === m[2] && d.type === m[1]);
       if (!def) return send(404, { metas: [] });
       const rawSkip = m[3] ? new URLSearchParams(m[3]).get('skip') : null;
-      const skip = rawSkip && /^\d{1,7}$/.test(rawSkip) ? Number(rawSkip) : 0;
+      // Any digit count: 8+ digits used to fail the regex and wrap to page 1.
+      const skip = rawSkip && /^\d+$/.test(rawSkip) ? Number(rawSkip) : 0;
       if (skip > MAX_SKIP) return send(200, { metas: [] });
       const idx = Math.floor(skip / PAGE);
       let metas = (await ensureChunk(def, idx)).slice(skip % PAGE);
@@ -437,7 +442,7 @@ const server = http.createServer(async (req, res) => {
     m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
     if (m) {
       const id = safeDecode(m[2]);
-      if (!id || id.length > 64) return send(404, { meta: null });
+      if (!id || id.length > 64 || /^tt0+$/.test(id)) return send(404, { meta: null });
       let item = byId.get(id);
       if (!item || item.type !== m[1]) item = await metaFallback(m[1], id);
       if (!item) return send(404, { meta: null });
