@@ -247,7 +247,7 @@ async function buildChunk(def, st) {
     // (addons de fontes/legendas so conhecem tt...), o excedente fica em
     // pending para o bloco seguinte em vez de encolher este bloco.
     const batch = st.buffer.splice(0, (PAGE - st.pending.length) + 15);
-    const mapped = await mapLimit(batch, 10,
+    const mapped = await mapLimit(batch, 20,
       async it => ({ it, imdb: await imdbId(def.type, it.id) }));
     const metas = mapped.filter(x => x.imdb)
       .map(x => toMeta(def, x.it, x.imdb));
@@ -272,8 +272,20 @@ async function ensureChunk(def, idx) {
   if (!Number.isInteger(idx) || idx < 0 || idx > MAX_SKIP / PAGE) return [];
   if (!def.service.providers) { await loadProviders(); if (!def.service.providers) return []; }
   const st = stateFor(def);
+  // Audit: skip=1000 on a cold catalog took 43.8s (11 chunks x ~115
+  // external_ids calls built sequentially inside one request). Cap the
+  // wait: building continues in background under the same lock, the
+  // next scroll request picks up further chunks instead of hanging.
+  const deadline = Date.now() + 9000;
   while (st.chunks.length <= idx && !st.exhausted) {
-    if (st.lock) { await st.lock.catch(() => {}); continue; }
+    if (st.lock) {
+      const left = deadline - Date.now();
+      if (left <= 0) return st.chunks[idx] || [];
+      await Promise.race([st.lock.catch(() => {}),
+        new Promise(r => setTimeout(r, left))]);
+      if (st.chunks.length <= idx && Date.now() >= deadline) return st.chunks[idx] || [];
+      continue;
+    }
     if (Date.now() - st.failAt < FAIL_BACKOFF) return st.chunks[idx] || [];
     const lock = buildChunk(def, st);
     st.lock = lock;
@@ -317,7 +329,7 @@ const iconCache = new Map();
 
 function manifest(base) {
   return {
-    id: 'org.top.portugal', version: '0.4.2', name: 'Top Portugal',
+    id: 'org.top.portugal', version: '0.4.3', name: 'Top Portugal',
     description: 'Filmes e séries de cada serviço de streaming em Portugal, atualizado automaticamente',
     logo: `${base}/icon/top-portugal.png`,
     background: `${base}/icon/top-portugal-bg.png`,
@@ -349,6 +361,9 @@ async function metaFallback(type, id) {
   if (!tmdbId) return null;
   const d = await tmdb(`/${kind}/${tmdbId}`, { append_to_response: 'external_ids' });
   if (!d || !Number.isInteger(d.id)) return null;
+  // Audit: meta/movie/tt0000000 returned a real unrelated TMDB title.
+  // A tt id must round-trip to the same imdb_id, else it does not exist.
+  if (id.startsWith('tt') && (!d.external_ids || d.external_ids.imdb_id !== id)) return null;
   const item = toMeta({ type },
     { ...d, genre_ids: (Array.isArray(d.genres) ? d.genres : []).map(g => g && g.id) },
     (d.external_ids && typeof d.external_ids.imdb_id === 'string'
